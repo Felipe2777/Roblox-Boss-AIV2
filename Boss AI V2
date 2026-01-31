@@ -1,0 +1,326 @@
+--[[
+	-----------------------------------------------------------------------
+	NAME: 		Advanced Boss AI (Certification Edition) v8 - FINAL PERFECT
+	AUTHOR: 	[Your Name]
+	
+	DEFINITIVE FIXES:
+	1. FIXED JITTER/TELEPORT: Reactivated 'AutoRotate = true' during chase.
+	   Manual rotation (CFrame Lerp) caused physics conflicts while moving.
+	2. FIXED STOPPING: Removed distance tolerance that froze the NPC.
+	3. NETWORK OWNERSHIP: Forced network ownership to server to prevent visual lag.
+	4. THREADING: Used task.spawn for heavy calculations without slowing down movement.
+	-----------------------------------------------------------------------
+]]
+
+-- === 1. SERVICES ===
+local PathfindingService = game:GetService("PathfindingService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+local Workspace = game:GetService("Workspace")
+
+-- === 2. FORWARD DECLARATION ===
+local attackMelee, attackRanged, moveSmart, updateAI 
+
+-- === 3. REFERENCES ===
+local npc = script.Parent
+local humanoid = npc:WaitForChild("Humanoid")
+local rootPart = npc:WaitForChild("HumanoidRootPart")
+
+-- NETWORK CONFIGURATION (CRITICAL TO AVOID TELEPORTING)
+-- This forces the server to calculate position, preventing the player's client 
+-- from "guessing" where the zombie is and teleporting it.
+if rootPart:CanSetNetworkOwnership() then
+	rootPart:SetNetworkOwner(nil)
+end
+
+humanoid.AutoRotate = true -- ACTIVATED! (Fixes jitter when walking)
+
+-- === 4. CONFIGURATION ===
+local SETTINGS = {
+	DetectionRange = 300,
+	AttackRangeMelee = 8,       
+	AttackRangeRanged = 65,     
+	DamageMelee = 25,
+	DamageSpecial = 45,
+
+	CooldownAttack = 1.5,
+	CooldownSpecial = 8,
+
+	WalkSpeed = 16,
+	RunSpeed = 24,
+
+	-- Path update frequency (seconds)
+	PathUpdateRate = 0.2
+}
+
+-- === 5. STATE ===
+local currentTarget = nil
+
+-- Timers
+local lastAttackTime = 0
+local lastSpecialTime = 0
+local lastPathTime = 0
+
+-- Flags
+local isEnraged = false       
+local isBusy = false         -- Action block (Attacking)
+local currentDest = Vector3.new(0,0,0) -- To avoid spamming MoveTo
+
+-- === 6. HELPER FUNCTIONS ===
+
+local function getDistance(pos1, pos2)
+	return (pos1 - pos2).Magnitude
+end
+
+-- Raycast to check for walls (Vision Check)
+local function hasLineOfSight(target)
+	if not target then return false end
+	local origin = rootPart.Position + Vector3.new(0, 2, 0)
+	local dest = target.HumanoidRootPart.Position
+	local dir = dest - origin
+
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = {npc}
+	params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local result = Workspace:Raycast(origin, dir, params)
+	if result then
+		return result.Instance:IsDescendantOf(target)
+	end
+	return true -- If nil, there is no obstacle
+end
+
+-- Frontal Raycast for navigation (Obstacle Check)
+local function isPathBlocked(targetPos)
+	local origin = rootPart.Position + Vector3.new(0, 2, 0)
+	local dir = (targetPos - origin).Unit * 8 -- Look 8 studs ahead
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = {npc}
+	params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local result = Workspace:Raycast(origin, dir, params)
+	return result and result.Instance.CanCollide
+end
+
+local function findNearestTarget()
+	local nearestPlr = nil
+	local minDistance = SETTINGS.DetectionRange
+	for _, player in pairs(Players:GetPlayers()) do
+		local char = player.Character
+		if char and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0 then
+			local dist = getDistance(rootPart.Position, char.HumanoidRootPart.Position)
+			if dist < minDistance then
+				minDistance = dist
+				nearestPlr = char
+			end
+		end
+	end
+	return nearestPlr
+end
+
+-- === 7. COMBAT (ATTACKS) ===
+
+attackMelee = function(target)
+	if isBusy then return end
+	isBusy = true 
+	humanoid.AutoRotate = false -- Disable auto-rotation for precise control during attack
+
+	task.spawn(function()
+		-- Rotate towards target before hitting
+		local lookPos = Vector3.new(target.HumanoidRootPart.Position.X, rootPart.Position.Y, target.HumanoidRootPart.Position.Z)
+		rootPart.CFrame = CFrame.lookAt(rootPart.Position, lookPos)
+
+		print("⚔️ [AI] Melee Hit")
+		humanoid.WalkSpeed = 0 
+
+		-- Visual Effect
+		local slash = Instance.new("Part")
+		slash.Size = Vector3.new(6, 1, 6)
+		slash.CFrame = rootPart.CFrame * CFrame.new(0, 0, -4) * CFrame.Angles(0,0,math.rad(45))
+		slash.Transparency = 0.5; slash.BrickColor = BrickColor.new("Bright red")
+		slash.CanCollide = false; slash.Anchored = true; slash.Parent = Workspace
+		Debris:AddItem(slash, 0.2)
+
+		wait(0.3) -- Impact time
+
+		-- Damage Logic (Spatial Query)
+		local overlapParams = OverlapParams.new()
+		overlapParams.FilterDescendantsInstances = {npc}
+		local hitBoxCF = rootPart.CFrame * CFrame.new(0, 0, -3.5)
+		local parts = Workspace:GetPartBoundsInBox(hitBoxCF, Vector3.new(5, 6, 5), overlapParams)
+		local hitList = {}
+
+		for _, part in pairs(parts) do
+			local h = part.Parent:FindFirstChild("Humanoid")
+			local hrp = part.Parent:FindFirstChild("HumanoidRootPart")
+			if h and h.Health > 0 and not hitList[h] and hrp then
+				h:TakeDamage(SETTINGS.DamageMelee)
+				hitList[h] = true
+				-- Knockback
+				local dir = (hrp.Position - rootPart.Position).Unit
+				hrp:ApplyImpulse(dir * 1000 + Vector3.new(0, 500, 0))
+			end
+		end
+
+		wait(0.4) -- Recovery
+		humanoid.WalkSpeed = isEnraged and SETTINGS.RunSpeed or SETTINGS.WalkSpeed
+		humanoid.AutoRotate = true -- Reactivate rotation to move
+		isBusy = false 
+	end)
+end
+
+attackRanged = function(target)
+	if isBusy then return end
+	isBusy = true 
+	humanoid.AutoRotate = false
+
+	task.spawn(function()
+		-- Rotate towards target
+		local lookPos = Vector3.new(target.HumanoidRootPart.Position.X, rootPart.Position.Y, target.HumanoidRootPart.Position.Z)
+		rootPart.CFrame = CFrame.lookAt(rootPart.Position, lookPos)
+
+		print("🔥 [AI] Special Ability")
+		humanoid.WalkSpeed = 0
+
+		-- Projectile
+		local rock = Instance.new("Part")
+		rock.Shape = Enum.PartType.Ball; rock.Size = Vector3.new(3, 3, 3)
+		rock.Material = Enum.Material.CrackedLava; rock.BrickColor = BrickColor.new("Really red")
+		rock.Position = rootPart.Position + Vector3.new(0, 5, 0)
+		rock.CanCollide = false; rock.Parent = Workspace
+
+		local trail = Instance.new("Trail"); trail.Parent = rock
+		trail.Attachment0 = Instance.new("Attachment", rock, CFrame.new(0,0.5,0))
+		trail.Attachment1 = Instance.new("Attachment", rock, CFrame.new(0,-0.5,0))
+		trail.Lifetime = 0.5
+
+		local dir = (target.HumanoidRootPart.Position - rock.Position).Unit
+		local bv = Instance.new("BodyVelocity")
+		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5); bv.Velocity = dir * 90
+		bv.Parent = rock
+
+		-- Manual impact loop
+		local t = 0
+		while t < 3 and rock.Parent do
+			t = t + RunService.Heartbeat:Wait()
+			local hits = Workspace:GetPartBoundsInRadius(rock.Position, 4)
+			for _, p in pairs(hits) do
+				if p.Parent ~= npc and p.Parent:FindFirstChild("Humanoid") then
+					p.Parent.Humanoid:TakeDamage(SETTINGS.DamageSpecial)
+					local ex = Instance.new("Explosion"); ex.Position = rock.Position
+					ex.BlastRadius = 6; ex.BlastPressure = 0; ex.Parent = Workspace
+					rock:Destroy()
+					break
+				end
+			end
+		end
+		if rock.Parent then rock:Destroy() end
+
+		wait(0.5)
+		humanoid.WalkSpeed = isEnraged and SETTINGS.RunSpeed or SETTINGS.WalkSpeed
+		humanoid.AutoRotate = true
+		isBusy = false
+	end)
+end
+
+-- === 8. SMART NAVIGATION ===
+
+moveSmart = function(targetPos)
+	-- Frequency control: Do not spam MoveTo if position hasn't changed much
+	-- This fixes "stuttering"
+	if (targetPos - currentDest).Magnitude < 2 then 
+		return -- If destination is almost the same, do nothing (keep walking)
+	end
+
+	-- Update saved destination
+	currentDest = targetPos
+
+	-- Navigation logic
+	if not isPathBlocked(targetPos) then
+		-- A. Clear Path (Direct)
+		humanoid:MoveTo(targetPos)
+	else
+		-- B. Blocked Path (Pathfinding)
+		if tick() - lastPathTime > SETTINGS.PathUpdateRate then
+			lastPathTime = tick()
+
+			task.spawn(function()
+				local path = PathfindingService:CreatePath({AgentRadius = 3, AgentCanJump = true})
+				local success = pcall(function() path:ComputeAsync(rootPart.Position, targetPos) end)
+
+				if success and path.Status == Enum.PathStatus.Success then
+					local wp = path:GetWaypoints()
+					if wp and wp[2] then
+						humanoid:MoveTo(wp[2].Position)
+						if wp[2].Action == Enum.PathWaypointAction.Jump then 
+							humanoid.Jump = true 
+						end
+					end
+				else
+					humanoid:MoveTo(targetPos) -- Fallback
+				end
+			end)
+		end
+	end
+end
+
+-- === 9. MAIN BRAIN ===
+
+updateAI = function()
+	if isBusy then return end -- If attacking, do not think
+
+	-- Phase 2 (Rage)
+	if humanoid.Health < (humanoid.MaxHealth * 0.5) and not isEnraged then
+		isEnraged = true
+		print("😡 [AI] PHASE 2 ACTIVATED")
+		if npc:FindFirstChild("Body Colors") then
+			npc["Body Colors"].TorsoColor3 = Color3.new(1,0,0) 
+		end
+	end
+
+	humanoid.WalkSpeed = isEnraged and SETTINGS.RunSpeed or SETTINGS.WalkSpeed
+
+	-- Find Target
+	if not currentTarget or currentTarget.Humanoid.Health <= 0 then
+		currentTarget = findNearestTarget()
+		return
+	end
+
+	local dist = getDistance(rootPart.Position, currentTarget.HumanoidRootPart.Position)
+	local canSee = hasLineOfSight(currentTarget)
+
+	-- DECISIONS
+	if dist <= SETTINGS.AttackRangeMelee then
+		-- Melee Range
+		if tick() - lastAttackTime > SETTINGS.CooldownAttack then
+			lastAttackTime = tick()
+			attackMelee(currentTarget)
+		else
+			-- Little trick: Look at player while waiting for cooldown
+			humanoid:MoveTo(rootPart.Position) -- Stop
+			local lookPos = Vector3.new(currentTarget.HumanoidRootPart.Position.X, rootPart.Position.Y, currentTarget.HumanoidRootPart.Position.Z)
+			rootPart.CFrame = CFrame.lookAt(rootPart.Position, lookPos)
+		end
+
+	elseif dist <= SETTINGS.AttackRangeRanged and canSee and isEnraged then
+		-- Ability Range
+		if tick() - lastSpecialTime > SETTINGS.CooldownSpecial then
+			lastSpecialTime = tick()
+			attackRanged(currentTarget)
+		else
+			moveSmart(currentTarget.HumanoidRootPart.Position)
+		end
+
+	else
+		-- Chase
+		moveSmart(currentTarget.HumanoidRootPart.Position)
+	end
+end
+
+-- Main Loop
+RunService.Heartbeat:Connect(function()
+	if humanoid.Health > 0 then
+		updateAI()
+	end
+end)
